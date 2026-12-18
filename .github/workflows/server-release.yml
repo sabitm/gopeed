@@ -1,0 +1,142 @@
+name: Linux server release
+
+on:
+  push:
+    tags:
+      - 'v*-sabitm.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      commit: ${{ steps.revision.outputs.commit }}
+    steps:
+      - name: Validate release tag
+        shell: bash
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-sabitm\.[0-9]+$ ]]; then
+            echo "Invalid server release tag: $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: Record the source commit
+        id: revision
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v5.6.0
+        with:
+          go-version-file: go.mod
+      - uses: subosito/flutter-action@v2.23.0
+        with:
+          flutter-version: '3.41.6'
+      - name: Build embedded web interface
+        working-directory: ui/flutter
+        run: |
+          flutter build web --no-web-resources-cdn
+          dart ../../.github/workflows/scripts/flutter_local_font.dart
+          cp -r build/web ../../cmd/web/dist
+      - name: Build and package Linux servers
+        env:
+          CGO_ENABLED: 0
+          GOOS: linux
+        run: |
+          mkdir -p dist
+          version=${GITHUB_REF_NAME#v}
+          for arch in amd64 arm64; do
+            name="gopeed-server-$GITHUB_REF_NAME-linux-$arch"
+            stage="$RUNNER_TEMP/$name"
+            mkdir -p "$stage"
+            GOARCH="$arch" go build -trimpath -tags nosqlite,web \
+              -ldflags "-s -w -X github.com/GopeedLab/gopeed/pkg/base.Version=$version" \
+              -o "$stage/gopeed" ./cmd/web
+            cp LICENSE "$stage/"
+            tar -C "$RUNNER_TEMP" -czf "dist/$name.tar.gz" "$name"
+          done
+      - uses: actions/upload-artifact@v4.6.2
+        with:
+          name: linux-server-archives
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  smoke-test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: linux-server-archives
+      - name: Test the packaged server
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          name="gopeed-server-$GITHUB_REF_NAME-linux-$TARGET_ARCH"
+          tar -xzf "$name.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/$name"
+          url=http://127.0.0.1:19999
+          ./gopeed --address 127.0.0.1 --port 19999 --storage-dir "$PWD/storage" >server.log 2>&1 &
+          server=$!
+          trap 'result=$?; kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; if (( result != 0 )); then tail -50 server.log; fi' EXIT
+          for attempt in {1..30}; do
+            if curl --fail --silent --max-time 2 "$url/api/v1/info" >info.json; then
+              break
+            fi
+            kill -0 "$server"
+            sleep 1
+          done
+          jq -e --arg arch "$TARGET_ARCH" --arg version "${GITHUB_REF_NAME#v}" \
+            '.code == 0 and .data.os == "linux" and .data.arch == $arch and .data.version == $version and .data.browserMediaCredentials == 1' info.json
+          curl --fail --silent --show-error --max-time 5 "$url/" -o index.html
+          grep -q 'flutter_bootstrap.js' index.html
+
+  publish:
+    needs: [build, smoke-test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4.3.0
+        with:
+          name: linux-server-archives
+      - name: Publish the server release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILT_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$tag_commit" != "$BUILT_COMMIT" ]]; then
+            echo 'The release tag no longer points to the commit that was built.' >&2
+            exit 1
+          fi
+          amd64="gopeed-server-$GITHUB_REF_NAME-linux-amd64.tar.gz"
+          arm64="gopeed-server-$GITHUB_REF_NAME-linux-arm64.tar.gz"
+          sha256sum "$amd64" "$arm64" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" "$amd64" "$arm64" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Gopeed Linux server $GITHUB_REF_NAME" \
+            --notes-file - <<'EOF'
+          Gopeed server for 64-bit Linux on x86-64 (amd64) or ARM (arm64). The archives contain the Gopeed executable with its web interface and REST API. Both packages were built and tested on GitHub-hosted runners.
+
+          Download the archive for your architecture and `SHA256SUMS`. Verify it with `sha256sum --ignore-missing -c SHA256SUMS`, then extract it and run `./gopeed --help` for configuration options.
+
+          This fork supports scoped browser media credentials for direct HTTPS downloads. Only forward credentials to a trusted Gopeed server. Credentials may be retained in task metadata and exposed through the task API.
+          EOF

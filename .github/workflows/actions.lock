@@ -27,6 +27,12 @@ workflows:
         - 'actions/checkout@v3.7.0'
         - 'actions/setup-go@v5.6.0'
         - 'release-drafter/release-drafter@v5.25.0'
+    '.github/workflows/server-release.yml':
+        - 'actions/checkout@v4.4.0'
+        - 'actions/download-artifact@v4.3.0'
+        - 'actions/setup-go@v5.6.0'
+        - 'actions/upload-artifact@v4.6.2'
+        - 'subosito/flutter-action@v2.23.0'
     '.github/workflows/test.yml':
         - 'actions/checkout@v3.7.0'
         - 'actions/checkout@v4.4.0'
