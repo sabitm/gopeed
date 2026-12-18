@@ -7,9 +7,17 @@ import (
 )
 
 type ReqExtra struct {
-	Method string            `json:"method"`
-	Header map[string]string `json:"header"`
-	Body   string            `json:"body"`
+	Method                  string                   `json:"method"`
+	Header                  map[string]string        `json:"header"`
+	Body                    string                   `json:"body"`
+	BrowserMediaCredentials *BrowserMediaCredentials `json:"browserMediaCredentials,omitempty"`
+}
+
+// BrowserMediaCredentials applies only to the exact HTTPS URL in URL.
+type BrowserMediaCredentials struct {
+	URL           string `json:"url"`
+	Cookie        string `json:"cookie,omitempty"`
+	Authorization string `json:"authorization,omitempty"`
 }
 
 // ChecksumOption specifies an expected checksum to verify against

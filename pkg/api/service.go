@@ -131,11 +131,12 @@ func (s *Service) JSON(method, rawPath string, query url.Values, body []byte, he
 
 func (s *Service) info(_ *Context) *Response {
 	return newOKResponse(map[string]any{
-		"version":  base.Version,
-		"runtime":  runtime.Version(),
-		"os":       runtime.GOOS,
-		"arch":     runtime.GOARCH,
-		"inDocker": base.InDocker == "true",
+		"version":                 base.Version,
+		"runtime":                 runtime.Version(),
+		"os":                      runtime.GOOS,
+		"arch":                    runtime.GOARCH,
+		"inDocker":                base.InDocker == "true",
+		"browserMediaCredentials": 1,
 	})
 }
 

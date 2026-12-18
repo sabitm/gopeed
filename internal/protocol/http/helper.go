@@ -106,12 +106,14 @@ func (f *Fetcher) buildRequestWithURL(ctx context.Context, req *base.Request, us
 	var (
 		method string
 		body   io.Reader
+		scoped *fhttp.BrowserMediaCredentials
 	)
 	headers := http.Header{}
 	if req.Extra == nil {
 		method = http.MethodGet
 	} else {
 		extra := req.Extra.(*fhttp.ReqExtra)
+		scoped = extra.BrowserMediaCredentials
 		if extra.Method != "" {
 			method = extra.Method
 		} else {
@@ -142,7 +144,103 @@ func (f *Fetcher) buildRequestWithURL(ctx context.Context, req *base.Request, us
 	if host := headers.Get(base.HttpHeaderHost); host != "" {
 		httpReq.Host = host
 	}
+	if scoped != nil {
+		if f.meta != nil && f.meta.Req != nil && f.meta.Req.SkipVerifyCert {
+			return nil, errors.New("browser media credentials require verified TLS")
+		}
+		if err = applyBrowserMediaCredentials(httpReq, req, scoped); err != nil {
+			return nil, err
+		}
+	}
 	return httpReq, nil
+}
+
+const maxBrowserMediaCredentialValueLength = 8192
+
+var errBrowserMediaRedirect = errors.New("redirects are disabled for browser media credentials")
+
+type browserMediaScopeKey struct{}
+
+func validBrowserMediaURL(raw string) bool {
+	if !strings.HasPrefix(raw, "https://") || strings.Contains(raw, "#") {
+		return false
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || r == '\\' {
+			return false
+		}
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return parsed.Scheme == "https" && parsed.Host != "" && parsed.Hostname() != "" &&
+		parsed.User == nil && parsed.Fragment == "" && parsed.RawFragment == "" && parsed.Opaque == ""
+}
+
+func validBrowserMediaCredentialValue(value string) bool {
+	if len(value) > maxBrowserMediaCredentialValueLength || !utf8.ValidString(value) || strings.TrimSpace(value) == "" {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func applyBrowserMediaCredentials(request *http.Request, task *base.Request, creds *fhttp.BrowserMediaCredentials) error {
+	if request == nil || request.URL == nil || task == nil || creds == nil {
+		return errors.New("invalid browser media credentials request")
+	}
+	if !validBrowserMediaURL(creds.URL) || task.URL != creds.URL || request.URL.String() != creds.URL ||
+		request.URL.Scheme != "https" || request.URL.Host == "" || request.URL.Hostname() == "" ||
+		request.URL.User != nil || request.URL.Fragment != "" || request.URL.RawFragment != "" || request.URL.Opaque != "" ||
+		task.SkipVerifyCert || request.Method != http.MethodGet ||
+		request.Body != nil || request.GetBody != nil || request.ContentLength != 0 ||
+		request.Host != request.URL.Host {
+		return errors.New("browser media credentials require the exact verified HTTPS GET URL")
+	}
+	if _, ok := request.Header[base.HttpHeaderHost]; ok {
+		return errors.New("browser media credentials do not allow a Host override")
+	}
+	if creds.Cookie == "" && creds.Authorization == "" {
+		return errors.New("browser media credentials are empty")
+	}
+	for _, value := range []string{creds.Cookie, creds.Authorization} {
+		if value != "" && !validBrowserMediaCredentialValue(value) {
+			return errors.New("invalid browser media credentials")
+		}
+	}
+	if request.Header == nil {
+		request.Header = http.Header{}
+	}
+	request.Header.Del("Cookie")
+	request.Header.Del("Authorization")
+	if creds.Cookie != "" {
+		request.Header.Set("Cookie", creds.Cookie)
+	}
+	if creds.Authorization != "" {
+		request.Header.Set("Authorization", creds.Authorization)
+	}
+	*request = *request.WithContext(context.WithValue(request.Context(), browserMediaScopeKey{}, true))
+	return nil
+}
+
+func checkBrowserMediaRedirect(req *http.Request, via []*http.Request) error {
+	if req != nil && req.Context().Value(browserMediaScopeKey{}) != nil {
+		return asTerminal(errBrowserMediaRedirect)
+	}
+	for _, prior := range via {
+		if prior != nil && prior.Context().Value(browserMediaScopeKey{}) != nil {
+			return asTerminal(errBrowserMediaRedirect)
+		}
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
 }
 
 // updateRedirectURL updates the redirect URL from the response.
@@ -267,7 +365,8 @@ func (f *Fetcher) buildClientWithTimeout(timeout time.Duration) *http.Client {
 	jar, _ := cookiejar.New(nil)
 	client, err := httpclient.NewClient(httpclient.Options{
 		Client: httpclient.ClientOptions{
-			Jar: jar,
+			Jar:           jar,
+			CheckRedirect: checkBrowserMediaRedirect,
 		},
 		Transport: httpclient.TransportOptions{
 			DialContext: (&net.Dialer{
