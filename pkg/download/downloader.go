@@ -493,6 +493,24 @@ func (d *Downloader) parseFm(url string) (fetcher.FetcherManager, error) {
 	return nil, ErrUnSupportedProtocol
 }
 
+func (d *Downloader) requestFetcherManager(req *base.Request) (fetcher.FetcherManager, error) {
+	if req == nil {
+		return nil, errors.New("download request is required")
+	}
+	if err := req.ValidateProtocol(); err != nil {
+		return nil, err
+	}
+	if req.Protocol == "" {
+		return d.parseFm(req.URL)
+	}
+	for _, fm := range d.cfg.FetchManagers {
+		if fm.Name() == req.Protocol {
+			return fm, nil
+		}
+	}
+	return nil, ErrUnSupportedProtocol
+}
+
 func (d *Downloader) setupFetcher(fm fetcher.FetcherManager, fetcher fetcher.Fetcher) {
 	ctl := controller.NewController()
 	ctl.TempDir = d.cfg.TempDir
@@ -640,6 +658,9 @@ func (d *Downloader) ResolveWithID(id string, req *base.Request) (rr *ResolveRes
 	if req == nil {
 		return nil, errors.New("resolve request is required")
 	}
+	if err := req.ValidateProtocol(); err != nil {
+		return nil, err
+	}
 	state := &resolveState{}
 	d.fetcherMapLock.Lock()
 	if d.closed.Load() {
@@ -670,7 +691,7 @@ func (d *Downloader) ResolveWithID(id string, req *base.Request) (rr *ResolveRes
 	if res != nil && len(res.Files) > 0 {
 		return &ResolveResult{Res: res, SuggestedDownloadDir: d.suggestedDownloadDir(res)}, nil
 	}
-	f, err := d.buildFetcher(req.URL)
+	f, err := d.buildFetcher(req)
 	if err != nil {
 		return nil, err
 	}
@@ -780,12 +801,12 @@ func (d *Downloader) CreateDirect(req *base.Request, opts *base.Options) (taskId
 func (d *Downloader) createDirect(req *base.Request, opts *base.Options, groupID string) (taskId string, err error) {
 	ensureRequestRawURL(req)
 	var fetcher fetcher.Fetcher
-	fetcher, err = d.buildFetcher(req.URL)
+	fetcher, err = d.buildFetcher(req)
 	if err != nil {
 		return
 	}
 	fetcher.Meta().Req = req
-	initOpt, err := d.initOptions(opts, req.URL)
+	initOpt, err := d.initOptions(opts, req)
 	if err != nil {
 		return
 	}
@@ -898,7 +919,7 @@ func (d *Downloader) CreateDirectBatchWithResult(req *base.CreateTaskBatch) (*Cr
 }
 
 func (d *Downloader) createTaskGroup(name, parentPath string) (*TaskGroup, bool, error) {
-	parentOpts, err := d.initOptions(&base.Options{Path: parentPath}, "")
+	parentOpts, err := d.initOptions(&base.Options{Path: parentPath}, nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1037,7 +1058,7 @@ func (d *Downloader) createResolved(rrId string, opts *base.Options, groupID str
 	if opts == nil {
 		opts = &base.Options{}
 	}
-	taskOpts, err := d.initOptions(opts.Clone(), fetcher.Meta().Req.URL)
+	taskOpts, err := d.initOptions(opts.Clone(), fetcher.Meta().Req)
 	if err != nil {
 		return "", err
 	}
@@ -1086,6 +1107,19 @@ func (d *Downloader) Patch(id string, req *base.Request, opts *base.Options) err
 			}()
 			if err != nil {
 				return err
+			}
+		}
+
+		if req != nil {
+			current := task.Meta.Req
+			if req.Protocol != "" && req.Protocol != current.Protocol {
+				return errors.New("cannot change an existing task's protocol hint")
+			}
+			if req.URL != "" && current.Protocol != "" {
+				updated := base.Request{URL: req.URL, Protocol: current.Protocol}
+				if err := updated.ValidateProtocol(); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -2297,7 +2331,7 @@ func (d *Downloader) resetTaskFetcher(task *Task) error {
 	if task == nil || task.Meta == nil || task.Meta.Req == nil {
 		return errors.New("task request is unavailable")
 	}
-	fm, err := d.parseFm(task.Meta.Req.URL)
+	fm, err := d.requestFetcherManager(task.Meta.Req)
 	if err != nil {
 		return err
 	}
@@ -2379,7 +2413,7 @@ func (d *Downloader) doCreate(f fetcher.Fetcher, opts *base.Options, groupID str
 	}
 	ensureRequestRawURL(f.Meta().Req)
 
-	fm, err := d.parseFm(f.Meta().Req.URL)
+	fm, err := d.requestFetcherManager(f.Meta().Req)
 	if err != nil {
 		return
 	}
@@ -2471,12 +2505,12 @@ func httpSizeOptions(opts *base.Options, protocol string) *base.Options {
 // an empty one, the selection is never nil and the base download directory
 // falls back to the configured one. The directory is decided and checked
 // against the white list when the task starts.
-func (d *Downloader) initOptions(opts *base.Options, requestURL string) (*base.Options, error) {
+func (d *Downloader) initOptions(opts *base.Options, req *base.Request) (*base.Options, error) {
 	if opts == nil {
 		opts = &base.Options{}
 	}
 	if opts.Size != 0 {
-		fm, err := d.parseFm(requestURL)
+		fm, err := d.requestFetcherManager(req)
 		if err != nil {
 			return nil, err
 		}
@@ -3005,7 +3039,7 @@ func logPanic(logDir string) {
 }
 
 func (d *Downloader) assignFetcherManager(task *Task) error {
-	fm, err := d.parseFm(task.Meta.Req.URL)
+	fm, err := d.requestFetcherManager(task.Meta.Req)
 	if err != nil {
 		return err
 	}
@@ -3013,8 +3047,8 @@ func (d *Downloader) assignFetcherManager(task *Task) error {
 	return nil
 }
 
-func (d *Downloader) buildFetcher(url string) (fetcher.Fetcher, error) {
-	fm, err := d.parseFm(url)
+func (d *Downloader) buildFetcher(req *base.Request) (fetcher.Fetcher, error) {
+	fm, err := d.requestFetcherManager(req)
 	if err != nil {
 		return nil, err
 	}

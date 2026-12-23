@@ -14,11 +14,14 @@ import (
 	"golang.org/x/exp/slices"
 )
 
+const RequestProtocolHLS = "hls"
+
 // Request download request
 type Request struct {
-	RawURL string `json:"rawUrl"`
-	URL    string `json:"url"`
-	Extra  any    `json:"extra"`
+	RawURL   string `json:"rawUrl"`
+	URL      string `json:"url"`
+	Protocol string `json:"protocol,omitempty"`
+	Extra    any    `json:"extra"`
 	// Labels is used to mark the download task
 	Labels map[string]string `json:"labels"`
 	// Proxy is special proxy config for request
@@ -57,6 +60,21 @@ func (r *Request) DelLabel(key string) {
 func (r *Request) Validate() error {
 	if r.URL == "" {
 		return fmt.Errorf("invalid request url")
+	}
+	return r.ValidateProtocol()
+}
+
+// ValidateProtocol checks an explicit hint independently of automatic URL routing.
+func (r *Request) ValidateProtocol() error {
+	if r.Protocol == "" {
+		return nil
+	}
+	if r.Protocol != RequestProtocolHLS {
+		return fmt.Errorf("unsupported request protocol hint: %q", r.Protocol)
+	}
+	u, err := url.Parse(r.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return fmt.Errorf("HLS protocol hint requires an HTTP(S) URL without user information")
 	}
 	return nil
 }

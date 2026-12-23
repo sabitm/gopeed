@@ -137,6 +137,7 @@ func (s *Service) info(_ *Context) *Response {
 		"arch":                    runtime.GOARCH,
 		"inDocker":                base.InDocker == "true",
 		"browserMediaCredentials": 1,
+		"hlsProtocolHint":         1,
 	})
 }
 

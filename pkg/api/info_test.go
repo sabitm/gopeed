@@ -33,12 +33,13 @@ func TestInfoAdvertisesBrowserMediaCredentials(t *testing.T) {
 		Code int `json:"code"`
 		Data struct {
 			BrowserMediaCredentials json.RawMessage `json:"browserMediaCredentials"`
+			HLSProtocolHint         json.RawMessage `json:"hlsProtocolHint"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Code != 0 || string(result.Data.BrowserMediaCredentials) != "1" {
+	if result.Code != 0 || string(result.Data.BrowserMediaCredentials) != "1" || string(result.Data.HLSProtocolHint) != "1" {
 		t.Fatalf("GET /api/v1/info = %s", body)
 	}
 }

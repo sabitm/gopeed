@@ -28,10 +28,18 @@ func hlsTestCdn(t *testing.T, segmentDelay time.Duration) (*httptest.Server, []b
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/master.m3u8", func(w http.ResponseWriter, r *http.Request) {
+	master := func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("#EXTM3U\n" +
 			"#EXT-X-STREAM-INF:BANDWIDTH=500000\nlow/index.m3u8\n" +
 			"#EXT-X-STREAM-INF:BANDWIDTH=2000000\nhigh/index.m3u8\n"))
+	}
+	mux.HandleFunc("/master.m3u8", master)
+	mux.HandleFunc("/opaque", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "sig=a%2Fb&key=1" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		master(w, r)
 	})
 	mux.HandleFunc("/low/index.m3u8", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("#EXTM3U\n#EXTINF:4,\nseg-0.ts\n#EXT-X-ENDLIST\n"))
@@ -112,6 +120,76 @@ func TestDownloader_HlsProtocolEndToEnd(t *testing.T) {
 	}
 	if string(data) != string(want) {
 		t.Errorf("merged file mismatch: %q", data)
+	}
+}
+
+func TestDownloader_HlsProtocolHint(t *testing.T) {
+	server, want := hlsTestCdn(t, 0)
+	storageDir := t.TempDir()
+	newDownloader := func() *Downloader {
+		d := NewDownloader(&DownloaderConfig{Storage: NewBoltStorage(storageDir), StorageDir: storageDir})
+		if err := d.Setup(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = d.Close() })
+		return d
+	}
+	d := newDownloader()
+	dir := t.TempDir()
+	playlist := server.URL + "/opaque?sig=a%2Fb&key=1"
+	var ids []string
+	for _, resolveFirst := range []bool{false, true} {
+		req := hlsResolveReferer()
+		req.URL, req.Protocol = playlist, base.RequestProtocolHLS
+		opts := &base.Options{Path: dir, Name: fmt.Sprintf("hls-%t.ts", resolveFirst), Size: 123}
+		var id string
+		var err error
+		if resolveFirst {
+			preview, err := d.Resolve(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err = d.CreateWithOptions(preview.ID, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			id, err = d.CreateDirect(req, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		ids = append(ids, id)
+		waitForTaskStatus(t, d, id, base.DownloadStatusDone, 10*time.Second)
+		task := d.GetTask(id)
+		if task.Protocol != "hls" || task.Meta.Req.URL != playlist || task.Meta.Opts.Size != 0 {
+			t.Fatalf("incorrect routing, URL, or size estimate: %+v", task.Meta)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, opts.Name))
+		if err != nil || string(data) != string(want) {
+			t.Fatalf("merged output: %q, error: %v", data, err)
+		}
+	}
+	if fm, err := d.requestFetcherManager(&base.Request{URL: playlist}); err != nil || fm.Name() != "http" {
+		t.Fatalf("unhinted URL should use HTTP: %v, %v", fm, err)
+	}
+	for _, req := range []*base.Request{
+		{URL: playlist, Protocol: "http"},
+		{URL: "file:///playlist", Protocol: base.RequestProtocolHLS},
+	} {
+		if _, err := d.CreateDirect(req, &base.Options{Path: dir}); err == nil {
+			t.Fatalf("accepted invalid protocol hint: %+v", req)
+		}
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restored := newDownloader()
+	for _, id := range ids {
+		task := restored.GetTask(id)
+		if task == nil || task.Meta.Req.Protocol != base.RequestProtocolHLS || task.fetcherManager == nil || task.fetcherManager.Name() != "hls" {
+			t.Fatalf("HLS routing was not restored for %s", id)
+		}
 	}
 }
 
